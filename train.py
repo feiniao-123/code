@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from datetime import timedelta
+from math import isfinite
+from pathlib import Path
+from time import monotonic
+from typing import Any
+
+import torch
+from accelerate import Accelerator
+from accelerate.utils import (
+    DistributedDataParallelKwargs, DistributedType, InitProcessGroupKwargs, set_seed,
+)
+
+from evaluate import Evaluator, save_evaluation, write_extractor_log
+from prepare_locomo import SPLIT_IDS
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from memoryr2_v1.data import get_split_samples, load_locomo
+from memoryr2_v1.policy import ROLE_NAMES
+from memoryr2_v1.trainer import MemoryRLTrainer
+from memoryr2_v1.encoder import TextEncoder
+from memoryr2_v1.progress import Progress
+from memoryr2_v1.training_log import TrainingImageLog
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def mean_or_zero(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def gather_mean(accelerator: Accelerator, value: float) -> float:
+    tensor = torch.tensor([value], dtype=torch.float32, device=accelerator.device)
+    gathered = accelerator.gather(tensor)
+    return float(gathered.mean().item())
+
+
+def summarize_chunks(accelerator: Accelerator, chunks, records: list[Any]) -> list[dict[str, Any]]:
+    chunk_indices = {chunk["chunk_sign"]: index for index, chunk in enumerate(chunks)}
+    role_indices = {role: index for index, role in enumerate(ROLE_NAMES)}
+    # Reduce sums and counts once per conversation so ranks with few actions do not
+    # carry the same weight as ranks with many actions.
+    totals = [[[0.0] * 5 for _ in ROLE_NAMES] for _ in chunks]
+    for record in records:
+        if not record.valid:
+            continue
+        index = chunk_indices[record.metadata["chunk_sign"]]
+        stats = totals[index][role_indices[record.role]]
+        stats[0] += record.reward
+        stats[1] += 1
+        loss = record.metadata.get("policy_loss")
+        if loss is not None:
+            if isfinite(loss):
+                stats[2] += loss
+                stats[3] += 1
+            else:
+                stats[4] += 1
+    tensor = torch.tensor(totals, dtype=torch.float64, device=accelerator.device)
+    totals = accelerator.reduce(tensor, reduction="sum").cpu().tolist()
+
+    def metrics(values):
+        reward, actions, loss, loss_actions, nonfinite_losses = values
+        return {
+            "mean_reward": reward / actions if actions else None,
+            "mean_loss": loss / loss_actions if loss_actions else None,
+            "actions": int(actions),
+            "loss_actions": int(loss_actions),
+            "nonfinite_losses": int(nonfinite_losses),
+        }
+
+    return [
+        {
+            "session": index,
+            "session_id": chunk["session_id"],
+            "chunk_sign": chunk["chunk_sign"],
+            **metrics(map(sum, zip(*role_totals, strict=True))),
+            "roles": {role: metrics(values) for role, values in zip(ROLE_NAMES, role_totals, strict=True)},
+        }
+        for index, (chunk, role_totals) in enumerate(zip(chunks, totals, strict=True), 1)
+    ]
+
+
+def save_rollout_trace(
+    output_dir: Path, process_index: int, sample_id: str, records: list[Any], metrics: dict[str, Any], *, epoch: int,
+) -> None:
+    trace_dir = output_dir / "rollouts" / f"rank-{process_index:02d}"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    trace_path = trace_dir / "actions.jsonl"
+    with trace_path.open("a", encoding="utf-8") as stream:
+        for record in records:
+            operation_event = record.metadata.get("operation_event") or {}
+            loss = record.metadata.get("policy_loss")
+            row = {
+                "epoch": epoch,
+                "sample_id": sample_id,
+                "chunk_sign": record.metadata["chunk_sign"],
+                "action_id": record.action_id,
+                "group_key": record.group_key,
+                "role": record.role,
+                "valid": record.valid,
+                "reward": record.reward,
+                "policy_loss": loss if loss is not None and isfinite(loss) else None,
+                "group_advantage": record.metadata.get("group_advantage", 0.0),
+                "prompt_token_count": record.metadata.get("prompt_token_count", 0),
+                "completion": record.metadata.get("completion_text", ""),
+                "fact_id": record.fact_id,
+                "source_dia_ids": sorted(record.source_dia_ids),
+                "candidate_pool_ids": record.metadata.get("candidate_pool_ids", []),
+                "selected_memory_ids": sorted(record.selected_memory_ids),
+                "affected_memory_ids": sorted(record.affected_memory_ids),
+                "operation": operation_event.get("operation"),
+                "operation_error": operation_event.get("error", ""),
+                "evicted_memory_id": operation_event.get("evicted_memory_id"),
+                "operation_event": operation_event,
+                "source_similarity": record.metadata.get("source_similarity"),
+            }
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with (trace_dir / "questions.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"epoch": epoch, **metrics}, ensure_ascii=False) + "\n")
+
+
+def validate_checkpoint(checkpoint, validation_samples, trainer, config, accelerator, progress, image_log):
+    if accelerator.is_main_process:
+        validated = checkpoint.with_name(f"{checkpoint.name}-validated")
+        progress.begin(checkpoint.name)
+        evaluator = Evaluator(
+            config, None, trainer.encoder, "joint", None, policy=trainer.policy,
+            extractor_log=image_log.directory / f"qwen_extractor_{checkpoint.name}_val.jsonl",
+        )
+        results = []
+        for conversation in validation_samples:
+            results.extend(evaluator._run_conversation(conversation, progress=progress))
+        progress("Save validated adapters", 0, 1)
+        for role in ROLE_NAMES:
+            shutil.copytree(checkpoint / role, validated / role, dirs_exist_ok=True)
+        summary = save_evaluation(results, "val", "joint", validated / "validation_results.jsonl")
+        marker = validated / "validation_metrics.json"
+        temporary = marker.with_suffix(".tmp")
+        temporary.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(marker)
+        progress("Save validated adapters", 1, 1)
+        progress.finish()
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+    else:
+        summary = None
+    accelerator.wait_for_everyone()
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Train the three memory-agent LoRA roles.")
+    parser.add_argument("--config", type=Path, default=Path("configs/train.json"))
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--model-path")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--log-dir", type=Path, help="Parent directory for the training PNG and JSONL.")
+    parser.add_argument("--qa-batch-size", type=int)
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--max-sessions", type=int, help="Limit each conversation for a smoke run.")
+    parser.add_argument("--resume-state", type=Path)
+    parser.add_argument("--extractor-sft", type=Path, required=True)
+    parser.add_argument("--matcher-sft", type=Path)
+    parser.add_argument("--manager-sft", type=Path, required=True)
+    parser.add_argument("--encoder-path", type=Path, required=True)
+    args = parser.parse_args()
+
+    config = load_config(args.config)
+    if args.data_dir:
+        config["data_dir"] = str(args.data_dir)
+    if args.model_path:
+        config["model_name_or_path"] = args.model_path
+    if args.output_dir:
+        config["output_dir"] = str(args.output_dir)
+    if args.epochs:
+        config["epochs"] = args.epochs
+    if args.qa_batch_size is not None:
+        config["qa_batch_size"] = args.qa_batch_size
+    if int(config.get("qa_batch_size", 2)) < 1:
+        parser.error("--qa-batch-size must be positive.")
+    if args.resume_state and any(args.resume_state.rglob("*_model_states.pt")):
+        parser.error("This GRPO launcher uses DDP. Use the saved SFT adapters for a new run from ZeRO-3.")
+    log_root = args.log_dir or Path(config.get("log_dir", "/data1/beichen/shiyan/log"))
+    for role in ROLE_NAMES:
+        path = getattr(args, f"{role}_sft")
+        if path is None:
+            saved_path = config.get(f"{role}_sft")
+            if not saved_path:
+                continue
+            path = Path(saved_path)
+        if not (path / "adapter_config.json").is_file() or not (path / "adapter_model.safetensors").is_file():
+            parser.error(f"{role} SFT adapter is incomplete: {path}")
+        config[f"{role}_sft"] = str(path)
+    encoder = TextEncoder(args.encoder_path)
+
+    accelerator = Accelerator(
+        mixed_precision=config.get("mixed_precision", "fp16"),
+        gradient_accumulation_steps=int(config.get("gradient_accumulation_steps", 1)),
+        kwargs_handlers=[
+            DistributedDataParallelKwargs(find_unused_parameters=True, broadcast_buffers=False),
+            InitProcessGroupKwargs(timeout=timedelta(hours=12)),
+        ],
+    )
+    if accelerator.distributed_type != DistributedType.MULTI_GPU:
+        parser.error("GRPO requires replicated FP16 DDP. Launch with configs/accelerate_ddp.yaml.")
+    if accelerator.mixed_precision != "fp16":
+        raise ValueError("This training configuration targets RTX 2080 and requires FP16.")
+    expected_group_size = int(config.get("group_size", 8))
+    if accelerator.num_processes != expected_group_size:
+        raise ValueError(
+            f"GRPO group_size is {expected_group_size}, but Accelerate started "
+            f"{accelerator.num_processes} processes. Set group_size to the GPU count."
+        )
+    if accelerator.num_processes < 2:
+        raise ValueError("Group-relative training needs at least two GPU processes.")
+
+    set_seed(int(config["seed"]) + accelerator.process_index)
+    conversations = load_locomo(config["data_dir"])
+    samples = {split: get_split_samples(conversations, split) for split in SPLIT_IDS}
+    if any({item["sample_id"] for item in samples[split]} != set(ids)
+           for split, ids in SPLIT_IDS.items()):
+        raise ValueError(f"Expected the Memory-R2 split under {config['data_dir']}.")
+    training_samples = sorted(samples["train"], key=lambda item: item["sample_id"])
+    validation_samples = samples["val"]
+    if args.max_sessions is not None:
+        if args.max_sessions < 1:
+            parser.error("--max-sessions must be positive.")
+        for conversation in training_samples + validation_samples:
+            conversation["chunks"] = conversation["chunks"][:args.max_sessions]
+            last_chunk = conversation["chunks"][-1]["chunk_sign"]
+            conversation["questions"] = [
+                question for question in conversation["questions"]
+                if question["last_evidence_chunk"] is not None
+                and question["last_evidence_chunk"] <= last_chunk
+            ]
+
+    output_dir = Path(config["output_dir"])
+    image_log = None
+    if accelerator.is_main_process:
+        image_log = TrainingImageLog(log_root, output_dir.name)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "train_config.json").write_text(
+            json.dumps({
+                **config, "encoder_path": str(args.encoder_path),
+                "log_dir": str(log_root), "image_log_dir": str(image_log.directory),
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Training image: {image_log.directory / 'training.png'}", flush=True)
+    accelerator.wait_for_everyone()
+
+    progress = Progress(accelerator.is_main_process)
+    total_sessions = sum(len(item["chunks"]) for item in training_samples)
+    progress.begin("Initialize GRPO")
+    progress("Load base model and SFT adapters", 0, 1)
+    trainer = MemoryRLTrainer(config, accelerator, encoder)
+    progress("Load base model and SFT adapters", 1, 1)
+    progress.finish()
+    if args.resume_state:
+        accelerator.load_state(str(args.resume_state))
+
+    first_epoch = 1
+    if args.resume_state:
+        checkpoint = args.resume_state.parent
+        state = json.loads((checkpoint / "progress.json").read_text(encoding="utf-8"))
+        first_epoch = int(state["epoch"]) + 1
+        validation_marker = checkpoint.with_name(f"{checkpoint.name}-validated") / "validation_metrics.json"
+        if state.get("validation_required") and not validation_marker.is_file():
+            summary = validate_checkpoint(checkpoint, validation_samples, trainer, config, accelerator, progress, image_log)
+            if image_log:
+                image_log.validation(int(state["epoch"]), summary)
+    total_epochs = int(config["epochs"])
+    for epoch in range(first_epoch, total_epochs + 1):
+        progress.start_epoch(total_sessions)
+        epoch_losses: list[float] = []
+        epoch_rewards: list[float] = []
+        epoch_answer_scores: list[float] = []
+        epoch_citation_scores: list[float] = []
+        for index, conversation in enumerate(training_samples, 1):
+            progress.begin(
+                f"E {epoch}/{total_epochs} D {index}/{len(training_samples)} {conversation['sample_id']}"
+            )
+            def report(stage, done, total):
+                if stage == "Rollout sessions" and done > 0:
+                    progress.complete_session()
+                progress(stage, done, total)
+
+            progress_callback = report if accelerator.is_main_process else None
+            def log_session(session, stats):
+                image_log.session(epoch, conversation["sample_id"], session, stats)
+
+            progress.start_rollout()
+            try:
+                result = trainer.run_conversation(
+                    conversation, epoch, progress=progress_callback,
+                    session_log=log_session if image_log else None,
+                )
+                if image_log:
+                    chunks_by_sign = {chunk["chunk_sign"]: chunk for chunk in conversation["chunks"]}
+                    for record in result["records"]:
+                        if record.role != "extractor":
+                            continue
+                        chunk = chunks_by_sign[record.metadata["chunk_sign"]]
+                        write_extractor_log(
+                            image_log.directory / "qwen_extractor_rollout.jsonl", trainer.policy.tokenizer,
+                            conversation["sample_id"], chunk, record.prompt_ids, record.completion_ids,
+                            record.metadata["completion_text"], phase="rollout", epoch=epoch, rank=0,
+                            grounded_dia_ids=sorted(record.source_dia_ids),
+                        )
+                update_started = monotonic()
+                local_loss = trainer.update_group(result["records"], progress=progress_callback)
+                update_seconds = monotonic() - update_started
+                chunk_metrics = summarize_chunks(accelerator, conversation["chunks"], result["records"])
+                if image_log:
+                    image_log.update(
+                        epoch, conversation["sample_id"], len(local_loss), update_seconds, chunk_metrics,
+                    )
+            finally:
+                progress.finish()
+            if config.get("save_rollout_traces", True):
+                save_rollout_trace(
+                    output_dir,
+                    accelerator.process_index,
+                    conversation["sample_id"],
+                    result["records"],
+                    result["metrics"],
+                    epoch=epoch,
+                )
+            epoch_losses.extend(local_loss)
+            epoch_rewards.extend(record.reward for record in result["records"] if record.valid)
+            epoch_answer_scores.extend(
+                float(question["answer_f1"])
+                for question in result["metrics"]["session_questions"]
+                if question.get("answerable")
+            )
+            epoch_citation_scores.extend(
+                float(question["citation_f1"])
+                for question in result["metrics"]["session_questions"]
+            )
+            if accelerator.is_main_process:
+                print(
+                    f"epoch={epoch} sample={conversation['sample_id']} "
+                    f"actions={len(result['records'])} "
+                    f"questions={len(result['metrics']['session_questions'])}",
+                    flush=True,
+                )
+
+        epoch_summary = {
+            "epoch": epoch,
+            "loss": gather_mean(accelerator, mean_or_zero(epoch_losses)),
+            "reward": gather_mean(accelerator, mean_or_zero(epoch_rewards)),
+            "answer_f1": gather_mean(accelerator, mean_or_zero(epoch_answer_scores)),
+            "citation_f1": gather_mean(accelerator, mean_or_zero(epoch_citation_scores)),
+        }
+        accelerator.wait_for_everyone()
+        checkpoint_dir = output_dir / f"checkpoint-{epoch:04d}"
+        progress.total_sessions = 0
+        progress.begin(f"Epoch {epoch}/{total_epochs}")
+        progress("Save checkpoint", 0, 2)
+        trainer.policy.save_adapters(checkpoint_dir)
+        progress("Save checkpoint", 1, 2)
+        accelerator.save_state(str(checkpoint_dir / "accelerate_state"))
+        accelerator.wait_for_everyone()
+        progress("Save checkpoint", 2, 2)
+        progress.finish()
+        if accelerator.is_main_process:
+            (checkpoint_dir / "progress.json").write_text(
+                json.dumps({"epoch": epoch, "validation_required": True}) + "\n", encoding="utf-8"
+            )
+            with (output_dir / "training_metrics.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(epoch_summary, ensure_ascii=False) + "\n")
+            print(json.dumps(epoch_summary, ensure_ascii=False), flush=True)
+            image_log.epoch(epoch_summary)
+        accelerator.wait_for_everyone()
+        summary = validate_checkpoint(checkpoint_dir, validation_samples, trainer, config, accelerator, progress, image_log)
+        if image_log:
+            image_log.validation(epoch, summary)
+
+    if accelerator.is_main_process:
+        print(f"Training complete. Adapter checkpoints are in {output_dir}.")
+    progress.close()
+    accelerator.wait_for_everyone()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

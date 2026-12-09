@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, PeftModel, get_peft_model_state_dict
+from safetensors.torch import save_file
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from .prompts import trim_prompt_ids
+
+
+ROLE_NAMES = ("extractor", "matcher", "manager")
+
+
+def lora_config(config):
+    return LoraConfig(
+        r=int(config["lora_rank"]),
+        lora_alpha=int(config["lora_alpha"]),
+        lora_dropout=float(config["lora_dropout"]),
+        target_modules=list(config["lora_target_modules"]),
+        bias="none",
+        task_type="CAUSAL_LM",
+    )
+
+
+@torch.no_grad()
+def generate_answers(model, tokenizer, prompt_ids, device, batch_size, max_new_tokens):
+    """Generate independently for each left-padded question in a small batch."""
+    answers = []
+    with model.disable_adapter(), torch.autocast(device_type=device.type, dtype=torch.float16):
+        for offset in range(0, len(prompt_ids), batch_size):
+            batch = prompt_ids[offset:offset + batch_size]
+            width = max(map(len, batch))
+            input_ids = torch.full(
+                (len(batch), width), tokenizer.pad_token_id, dtype=torch.long, device=device,
+            )
+            attention_mask = torch.zeros_like(input_ids)
+            for row, ids in enumerate(batch):
+                input_ids[row, -len(ids):] = torch.tensor(ids, dtype=torch.long, device=device)
+                attention_mask[row, -len(ids):] = 1
+            outputs = model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                use_cache=True,
+                synced_gpus=False,
+            )
+            answers.extend(tokenizer.batch_decode(outputs[:, width:], skip_special_tokens=True))
+    return answers
+
+
+@dataclass
+class ActionRecord:
+    action_id: str
+    group_key: str
+    role: str
+    prompt_ids: list[int]
+    completion_ids: list[int]
+    old_log_probs: list[float]
+    valid: bool = True
+    reward: float = 0.0
+    source_dia_ids: set[str] = field(default_factory=set)
+    fact_id: str = ""
+    selected_memory_ids: set[str] = field(default_factory=set)
+    affected_memory_ids: set[str] = field(default_factory=set)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class MultiRolePolicy:
+    def __init__(self, config: dict[str, Any], accelerator: Any):
+        self.config = config
+        self.accelerator = accelerator
+        self.device = accelerator.device
+        self.max_prompt_tokens = int(config["max_prompt_tokens"])
+        self.max_response_tokens = int(config["max_response_tokens"])
+        self.max_total_tokens = self.max_prompt_tokens + self.max_response_tokens
+        self.qa_batch_size = int(config.get("qa_batch_size", 2))
+        if self.qa_batch_size < 1:
+            raise ValueError("qa_batch_size must be at least 1.")
+
+        model_path = config["model_name_or_path"]
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_path,
+            local_files_only=bool(config.get("local_files_only", False)),
+            use_fast=True,
+        )
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+        base = AutoModelForCausalLM.from_pretrained(
+            model_path,
+            torch_dtype=torch.float16,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+            local_files_only=bool(config.get("local_files_only", False)),
+        )
+        base.config.use_cache = False
+        base.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
+        if hasattr(base, "enable_input_require_grads"):
+            base.enable_input_require_grads()
+
+        self.model: PeftModel = PeftModel.from_pretrained(
+            base, config["extractor_sft"], adapter_name="extractor", is_trainable=True,
+        )
+        if matcher_sft := config.get("matcher_sft"):
+            self.model.load_adapter(matcher_sft, adapter_name="matcher", is_trainable=True)
+        else:
+            self.model.add_adapter("matcher", lora_config(config))
+        self.model.load_adapter(config["manager_sft"], adapter_name="manager", is_trainable=True)
+        for name, parameter in self.model.named_parameters():
+            parameter.requires_grad_("lora_" in name)
+            if parameter.requires_grad:
+                parameter.data = parameter.data.float()
+
+        self.optimizer = torch.optim.AdamW(
+            [parameter for parameter in self.model.parameters() if parameter.requires_grad],
+            lr=float(config["learning_rate"]),
+            weight_decay=float(config.get("weight_decay", 0.0)),
+            eps=1e-8,
+        )
+        self.model, self.optimizer = accelerator.prepare(self.model, self.optimizer)
+        self._set_adapter("extractor")
+
+    def _unwrapped(self) -> PeftModel:
+        return self.accelerator.unwrap_model(self.model)
+
+    def _set_adapter(self, role: str) -> None:
+        if role not in ROLE_NAMES:
+            raise ValueError(f"Unknown policy role {role!r}.")
+        self._unwrapped().set_adapter(role)
+        # Keep DDP's registered trainable parameter set stable across role switches.
+        for name, parameter in self._unwrapped().named_parameters():
+            if "lora_" in name:
+                parameter.requires_grad_(True)
+
+    def encode_prompt(self, text: str) -> list[int]:
+        token_ids = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True
+        )
+        return trim_prompt_ids(token_ids, self.max_prompt_tokens)
+
+    def _completion_inputs(
+        self, prompt_ids: list[int], completion_ids: list[int]
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        completion_ids = completion_ids[: self.max_response_tokens]
+        max_prompt_length = max(1, self.max_total_tokens - len(completion_ids))
+        prompt_ids = prompt_ids[-max_prompt_length:]
+        if not prompt_ids:
+            prompt_ids = [self.tokenizer.bos_token_id or self.tokenizer.eos_token_id]
+        full_ids = prompt_ids + completion_ids
+        input_ids = torch.tensor([full_ids], dtype=torch.long, device=self.device)
+        attention_mask = torch.ones_like(input_ids)
+        return input_ids, attention_mask, completion_ids
+
+    def _response_log_probs(
+        self, prompt_ids: list[int], completion_ids: list[int], with_grad: bool
+    ) -> torch.Tensor:
+        input_ids, attention_mask, completion_ids = self._completion_inputs(
+            prompt_ids, completion_ids
+        )
+        target_ids = torch.tensor(completion_ids, dtype=torch.long, device=self.device)
+        context = torch.enable_grad() if with_grad else torch.no_grad()
+        model = self.model if with_grad else self._unwrapped()
+        with context, self.accelerator.autocast():
+            output = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+                logits_to_keep=len(completion_ids) + 1,
+            )
+            logits = output.logits[0, :-1].float()
+            return F.log_softmax(logits, dim=-1).gather(
+                dim=-1, index=target_ids[:, None]
+            ).squeeze(-1)
+
+    def sample(
+        self,
+        role: str,
+        prompt: str,
+        action_id: str,
+        group_key: str,
+        valid: bool = True,
+        metadata: dict[str, Any] | None = None,
+        stochastic: bool = True,
+    ) -> ActionRecord:
+        self._set_adapter(role)
+        prompt_ids = self.encode_prompt(prompt)
+        input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=self.device)
+        attention_mask = torch.ones_like(input_ids)
+        unwrapped = self._unwrapped()
+        unwrapped.eval()
+        with torch.no_grad(), self.accelerator.autocast():
+            output_ids = unwrapped.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=self.max_response_tokens,
+                do_sample=stochastic,
+                temperature=1.0 if stochastic else None,
+                top_p=1.0 if stochastic else None,
+                top_k=0 if stochastic else None,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+                use_cache=True,
+                synced_gpus=False,
+            )[0]
+        completion_ids = output_ids[len(prompt_ids) :].tolist()
+        if self.tokenizer.eos_token_id in completion_ids:
+            eos_position = completion_ids.index(self.tokenizer.eos_token_id)
+            completion_ids = completion_ids[: eos_position + 1]
+        old_log_probs = (
+            self._response_log_probs(prompt_ids, completion_ids, with_grad=False).float().cpu().tolist()
+            if stochastic and completion_ids else []
+        )
+        self.model.train()
+        completion_text = self.tokenizer.decode(completion_ids, skip_special_tokens=True)
+        return ActionRecord(
+            action_id=action_id,
+            group_key=group_key,
+            role=role,
+            prompt_ids=prompt_ids,
+            completion_ids=completion_ids,
+            old_log_probs=old_log_probs,
+            valid=valid,
+            metadata={
+                **(metadata or {}),
+                "completion_text": completion_text,
+                "prompt_token_count": len(prompt_ids),
+            },
+        )
+
+    def answer(self, prompt: str) -> str:
+        return self.answer_batch([prompt])[0]
+
+    def answer_batch(self, prompts: list[str]) -> list[str]:
+        unwrapped = self._unwrapped()
+        was_training = unwrapped.training
+        unwrapped.eval()
+        try:
+            return generate_answers(
+                unwrapped, self.tokenizer, [self.encode_prompt(prompt) for prompt in prompts],
+                self.device, self.qa_batch_size, int(self.config["max_answer_tokens"]),
+            )
+        finally:
+            unwrapped.train(was_training)
+
+    def update_action(self, role: str, record: ActionRecord | None, advantage: float) -> float:
+        self._set_adapter(role)
+        if record is None or not record.completion_ids or advantage == 0.0:
+            # Other ranks may have a real action. Use the same adapter and a
+            # minimal forward so DDP sees a matching backward pass.
+            eos = self.tokenizer.eos_token_id
+            prompt_ids, completion_ids, old_scores = [eos], [eos], [0.0]
+            advantage = 0.0
+        else:
+            prompt_ids, completion_ids = record.prompt_ids, record.completion_ids
+            old_scores = record.old_log_probs
+
+        with self.accelerator.accumulate(self.model):
+            current = self._response_log_probs(prompt_ids, completion_ids, with_grad=True)
+            old = torch.tensor(old_scores, dtype=torch.float32, device=self.device)
+            ratio = (current - old).clamp(-20.0, 20.0).exp()
+            clip = float(self.config["clip_epsilon"])
+            objective = torch.minimum(
+                ratio * advantage,
+                ratio.clamp(1.0 - clip, 1.0 + clip) * advantage,
+            )
+            loss = -objective.mean()
+            self.accelerator.backward(loss)
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
+        return float(loss.detach().item())
+
+    def save_adapters(self, output_dir: str | Path) -> None:
+        self.accelerator.wait_for_everyone()
+        state_dict = self.accelerator.get_state_dict(self.model)
+        if self.accelerator.is_main_process:
+            unwrapped = self._unwrapped()
+            for role in ROLE_NAMES:
+                role_dir = Path(output_dir) / role
+                role_dir.mkdir(parents=True, exist_ok=True)
+                adapter_state = get_peft_model_state_dict(
+                    unwrapped,
+                    state_dict=state_dict,
+                    adapter_name=role,
+                )
+                adapter_state = {
+                    key: value.detach().cpu().contiguous()
+                    for key, value in adapter_state.items()
+                }
+                save_file(adapter_state, str(role_dir / "adapter_model.safetensors"))
+                unwrapped.peft_config[role].save_pretrained(role_dir)
+        self.accelerator.wait_for_everyone()
