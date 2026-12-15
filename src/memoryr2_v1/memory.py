@@ -2,10 +2,62 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from .json_utils import valid_fact_fields
+
+
+QUERY_STOP_WORDS = frozenset(
+    "a an and are as at be been by did do does for from had has have how i in is it of on or "
+    "so that the their them they this to was were what when where which who why will with".split()
+)
+
+
+def _claim_key(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _verified_update(before, fact, proposed_text, requested_ids):
+    """Keep provenance only for complete claims that are still present."""
+    old_ids = {source["dia_id"] for source in before["sources"]}
+    old_claims = before.get("source_claims")
+    if old_claims is None:
+        # A legacy multi-source record does not tell us which source backs which claim.
+        old_claims = {dia_id: [before["fact_text"]] for dia_id in old_ids} if len(old_ids) == 1 else {}
+    retained = {
+        dia_id: claims for dia_id, claims in old_claims.items()
+        if dia_id in old_ids and dia_id in requested_ids
+    }
+    incoming = str(fact.get("fact_text", "")).strip()
+    incoming_key = _claim_key(incoming)
+    known = {_claim_key(claim): claim for claims in retained.values() for claim in claims}
+    known[incoming_key] = incoming
+    proposed_key = _claim_key(proposed_text)
+    old_text = before["fact_text"]
+    if proposed_key in known:
+        keys = [proposed_key]
+    elif proposed_key == _claim_key(f"{old_text} {incoming}"):
+        old_key = _claim_key(old_text)
+        keys = [old_key] if old_key in known else [_claim_key(line) for line in old_text.splitlines() if line.strip()]
+        keys.append(incoming_key)
+    else:
+        keys = [_claim_key(line) for line in proposed_text.splitlines() if line.strip()]
+    if not incoming_key or incoming_key not in keys or any(key not in known for key in keys):
+        return None
+    claims_by_source = {
+        dia_id: list(dict.fromkeys(known[_claim_key(claim)] for claim in claims if _claim_key(claim) in keys))
+        for dia_id, claims in retained.items()
+    }
+    claims_by_source = {dia_id: claims for dia_id, claims in claims_by_source.items() if claims}
+    keep_ids = set(claims_by_source)
+    incoming_claims = claims_by_source.setdefault(str(fact["dia_id"]), [])
+    if incoming not in incoming_claims:
+        incoming_claims.append(incoming)
+    return "\n".join(known[key] for key in dict.fromkeys(keys)), claims_by_source, keep_ids
 
 
 class MemoryBank:
@@ -95,11 +147,21 @@ class MemoryBank:
         written_text = str(
             (operation.get("fact_text") if action == "UPDATE" else None) or fact.get("fact_text", "")
         ).strip()
-        written_fields = (operation.get("fact") if action == "UPDATE" else None) or fact.get("fact")
+        written_fields = fact.get("fact")
         if action == "ADD" and evicted_id and (
             evicted_id not in selected_candidate_ids or evicted_before is None
         ):
             error = "ADD eviction target must be one of the selected candidates."
+        verified_claims = {}
+        keep_ids = set()
+        if action == "UPDATE" and before is not None and target_id in selected_candidate_ids and source_id and written_text:
+            raw_keep_ids = operation.get("keep_source_dia_ids")
+            requested_ids = {value for value in raw_keep_ids if isinstance(value, str)} if isinstance(raw_keep_ids, list) else set()
+            update = _verified_update(before, fact, written_text, requested_ids)
+            if update is None:
+                error = "UPDATE text must include the new fact and may only reuse complete supported old claims."
+            else:
+                written_text, verified_claims, keep_ids = update
         old_target = before if action in {"UPDATE", "DELETE"} else evicted_before if action == "ADD" else None
         old_tokens = self.token_count(old_target["fact_text"]) if old_target else 0
         new_tokens = self.token_count(written_text) if action in {"ADD", "UPDATE"} else 0
@@ -133,6 +195,7 @@ class MemoryBank:
                         "session_time": fact.get("session_time", ""),
                     }],
                     "source_facts": {source_id: fact_id},
+                    "source_claims": {source_id: [written_text]},
                     "source_actions": {source_id: lineage},
                     "created_chunk": chunk_sign,
                     "updated_chunk": chunk_sign,
@@ -146,16 +209,6 @@ class MemoryBank:
                 affected_id = target_id
                 old_record = self.records[target_id]
                 old_sources = old_record.get("sources", [])
-                raw_keep_ids = operation.get("keep_source_dia_ids") or []
-                if not isinstance(raw_keep_ids, list):
-                    raw_keep_ids = []
-                keep_ids = {
-                    str(value)
-                    for value in raw_keep_ids
-                    if isinstance(value, str)
-                }
-                allowed_old_ids = {item.get("dia_id") for item in old_sources}
-                keep_ids &= allowed_old_ids
                 new_sources = [item for item in old_sources if item.get("dia_id") in keep_ids]
                 if source_id and source_id not in {item.get("dia_id") for item in new_sources}:
                     new_sources.append({
@@ -166,6 +219,7 @@ class MemoryBank:
                 old_record["fact"] = copy.deepcopy(written_fields)
                 old_record["fact_text"] = written_text
                 old_record["sources"] = new_sources
+                old_record["source_claims"] = verified_claims
                 previous_actions = old_record.get("source_actions", {})
                 update_actions = [role_action_id, matcher_action_id] if matcher_action_id else [role_action_id]
                 old_record["source_actions"] = {
@@ -217,8 +271,91 @@ class MemoryBank:
                     self.records[memory_id].get("citation_count", 0)
                 ) + 1
 
-    def answer_context(self, question: str, top_k: int = 10) -> list[dict[str, Any]]:
-        return [record for record, _ in self.search(question, top_k=top_k)]
+    def evidence_claims(self, evidence_ids: set[str]) -> dict[str, set[str]]:
+        claims = {}
+        for record in self.records.values():
+            source_claims = record.get("source_claims", {})
+            for source in record["sources"]:
+                dia_id = source["dia_id"]
+                if dia_id in evidence_ids:
+                    claims.setdefault(dia_id, set()).update(
+                        _claim_key(text) for text in source_claims.get(dia_id, [record["fact_text"]])
+                    )
+        return claims
+
+    def answer_context(
+        self, question: str, top_k: int | None = 10, *, method: str = "hybrid",
+    ) -> list[dict[str, Any]]:
+        if top_k is not None and top_k < 1:
+            return []
+        if method == "vector":
+            return [record for record, _ in self.search(question, top_k=len(self.records) if top_k is None else top_k)]
+        if method != "hybrid":
+            raise ValueError(f"Unknown QA retrieval method {method!r}.")
+        if not self.records or not question.strip():
+            return []
+
+        def terms(text):
+            return set(re.findall(r"[^\W_]+", text.casefold())) - QUERY_STOP_WORDS
+
+        query_terms = terms(question)
+        documents = [
+            (record, terms(record["fact_text"]) | terms(" ".join(
+                str(source.get("session_time") or "") for source in record.get("sources", [])
+            )))
+            for record in self.records.values()
+        ]
+        frequency = Counter(term for _, words in documents for term in words & query_terms)
+        weights = {
+            term: math.log1p((len(documents) - frequency[term] + 0.5) / (frequency[term] + 0.5))
+            for term in frequency
+        }
+        weight_total = sum(weights.values()) or 1.0
+        query_vector = self.encoder.cached(question)
+        ranked = []
+        for record, words in documents:
+            similarity = float(query_vector @ self.encoder.cached(record["fact_text"]))
+            lexical = sum(weights[term] for term in sorted(words & weights.keys())) / weight_total
+            if similarity > 0 or lexical > 0:
+                score = 0.75 * max(0.0, similarity) + 0.25 * lexical
+                ranked.append((score, record["memory_id"], record))
+
+        covered_sources: dict[str, set[str]] = {}
+        candidates = []
+        for _, _, record in sorted(ranked, key=lambda item: (-item[0], item[1])):
+            text = " ".join(record["fact_text"].casefold().split())
+            sources = {source["dia_id"] for source in record.get("sources", []) if source.get("dia_id")}
+            if text in covered_sources and sources <= covered_sources[text]:
+                continue
+            covered_sources.setdefault(text, set()).update(sources)
+            candidates.append(record)
+            if len(candidates) == top_k:
+                break
+        return candidates
+
+    def evidence_candidates(self, expected_ids: set[str]) -> list[dict[str, Any]]:
+        """Rank gold-source candidates, retaining distinct facts from the same source."""
+        candidates = []
+        for record in self.records.values():
+            evidence = {source["dia_id"] for source in record["sources"]} & expected_ids
+            if evidence:
+                candidates.append((record, evidence))
+        missing = set(expected_ids)
+        chosen = []
+        seen = set()
+        while candidates:
+            index = max(
+                range(len(candidates)),
+                key=lambda i: (len(candidates[i][1] & missing), len(candidates[i][1])),
+            )
+            record, evidence = candidates.pop(index)
+            key = (_claim_key(record["fact_text"]), frozenset(evidence))
+            if key in seen:
+                continue
+            chosen.append(record)
+            seen.add(key)
+            missing -= evidence
+        return chosen
 
 
 def write_memory_json(directory: Path, name: str, payload):

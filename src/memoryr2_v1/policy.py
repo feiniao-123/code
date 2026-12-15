@@ -10,7 +10,7 @@ from peft import LoraConfig, PeftModel, get_peft_model_state_dict
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .prompts import trim_prompt_ids
+from .prompts import encode_chat_prompt, trim_prompt_ids
 
 
 ROLE_NAMES = ("extractor", "matcher", "manager")
@@ -146,9 +146,7 @@ class MultiRolePolicy:
                 parameter.requires_grad_(True)
 
     def encode_prompt(self, text: str) -> list[int]:
-        token_ids = self.tokenizer.apply_chat_template(
-            [{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True
-        )
+        token_ids = encode_chat_prompt(self.tokenizer, text)
         return trim_prompt_ids(token_ids, self.max_prompt_tokens)
 
     def _completion_inputs(
@@ -244,12 +242,15 @@ class MultiRolePolicy:
         return self.answer_batch([prompt])[0]
 
     def answer_batch(self, prompts: list[str]) -> list[str]:
+        return self.answer_ids_batch([self.encode_prompt(prompt) for prompt in prompts])
+
+    def answer_ids_batch(self, prompt_ids: list[list[int]]) -> list[str]:
         unwrapped = self._unwrapped()
         was_training = unwrapped.training
         unwrapped.eval()
         try:
             return generate_answers(
-                unwrapped, self.tokenizer, [self.encode_prompt(prompt) for prompt in prompts],
+                unwrapped, self.tokenizer, prompt_ids,
                 self.device, self.qa_batch_size, int(self.config["max_answer_tokens"]),
             )
         finally:

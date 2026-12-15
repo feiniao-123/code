@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+from .json_utils import DEFAULT_QA_ANSWER_FORMAT
 
 
 def trim_prompt_ids(ids, limit):
@@ -9,6 +12,33 @@ def trim_prompt_ids(ids, limit):
         return ids
     head = min(256, limit // 4)
     return ids[:head] + ids[-(limit - head):]
+
+
+def encode_chat_prompt(tokenizer, prompt: str) -> list[int]:
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True,
+    )
+
+
+def pack_answer_context(
+    tokenizer, question, candidates, max_tokens, *, top_k=None, skipped_ids=None,
+    answer_format=DEFAULT_QA_ANSWER_FORMAT,
+):
+    """Return the exact input IDs and the complete records visible to the model."""
+    packed = []
+    prompt_ids = encode_chat_prompt(tokenizer, build_answer_prompt(question, [], answer_format))
+    if len(prompt_ids) > max_tokens:
+        raise ValueError("Question and answer instructions exceed the QA input budget.")
+    for record in candidates:
+        if top_k is not None and len(packed) >= top_k:
+            break
+        trial = encode_chat_prompt(tokenizer, build_answer_prompt(question, [*packed, record], answer_format))
+        if len(trial) <= max_tokens:
+            packed.append(record)
+            prompt_ids = trial
+        elif skipped_ids is not None:
+            skipped_ids.append(record["memory_id"])
+    return prompt_ids, packed
 
 
 def build_extractor_prompt(
@@ -33,6 +63,8 @@ def build_extractor_prompt(
 Return only a JSON object with a `facts` array. Each fact must be atomic, self-contained,
 faithful to the dialogue, and include `fact_text`, a structured `fact` object, and the
 exact source `dia_id`. Do not invent facts. A single utterance may support multiple facts.
+Keep the exact names, numbers, dates, list items and negation needed to understand each claim.
+Split independent claims from the same utterance into short facts with the same source ID.
 Use empty `facts` when nothing should be remembered.
 
 Conversation ID: {sample_id}
@@ -76,6 +108,9 @@ At capacity, ADD may set evict_memory_id to replace a selected obsolete memory a
 Leave it null otherwise.
 Keep sources that still support the resulting fact and drop sources disproved by a
 correction. Every source ID must come from the new fact or selected candidates.
+For UPDATE, copy the new fact_text exactly. When keeping older claims as well, copy
+the full supported claims as separate lines and list their sources in keep_source_dia_ids.
+The program only keeps a source alongside the complete claim that it supports.
 Return only JSON with keys `operation`, `memory_id`, `fact_text`, `fact`, and
 `keep_source_dia_ids`. Use null for `memory_id` when no target is needed.
 The memory bank uses {tokens_used} of {memory_token_budget} tokens.
@@ -88,20 +123,58 @@ Selected old memories:
 {json.dumps(selected_candidates, ensure_ascii=False)}"""
 
 
+def align_manager_supervision(prompt, target):
+    """Translate existing builder-generated UPDATE examples to supported claims."""
+    header, separator, examples = prompt.partition("\n\nNew fact:\n")
+    fact_json, candidate_separator, candidates_json = examples.partition("\n\nSelected old memories:\n")
+    usage = re.search(r"The memory bank uses (\d+) of (\d+) tokens\.", header)
+    if not (separator and candidate_separator and usage):
+        return prompt, target
+    fact = json.loads(fact_json)
+    candidates = json.loads(candidates_json)
+    prompt = build_manager_prompt(fact, candidates, int(usage[2]), int(usage[1]))
+    if target.get("operation") != "UPDATE":
+        return prompt, target
+    candidate = next(item for item in candidates if item["memory_id"] == target["memory_id"])
+    requested = set(target.get("keep_source_dia_ids") or [])
+    existing = {source["dia_id"] for source in candidate["sources"]}
+    source_claims = candidate.get("source_claims")
+    if source_claims is None:
+        source_claims = {source: [candidate["fact_text"]] for source in existing} if len(existing) == 1 else {}
+    keep_ids = sorted(requested & existing & source_claims.keys())
+    lines = [claim for dia_id in keep_ids for claim in source_claims[dia_id]]
+    lines.append(fact["fact_text"])
+    return prompt, {
+        **target, "fact_text": "\n".join(dict.fromkeys(lines)), "fact": fact["fact"],
+        "keep_source_dia_ids": keep_ids,
+    }
+
+
 def build_answer_prompt(
-    question: str, memories: list[dict[str, Any]], require_answer: bool = True
+    question: str, memories: list[dict[str, Any]], answer_format: str = DEFAULT_QA_ANSWER_FORMAT,
 ) -> str:
-    instruction = (
-        "Answer the question using only the supplied memories."
-        if require_answer
-        else "The benchmark marks this question unanswerable. Abstain by saying I don't know."
-    )
-    return f"""{instruction} If the memories are insufficient, say I don't know.
+    visible = [
+        {"memory_id": record["memory_id"], "fact_text": record["fact_text"], "sources": [
+            {key: source[key] for key in ("dia_id", "session_id", "session_time") if key in source}
+            for source in record.get("sources", [])
+        ]}
+        for record in memories
+    ]
+    if answer_format == "legacy":
+        instructions = """Answer the question using only the supplied memories. If the memories are insufficient, say I don't know.
 Return JSON with answer, reason, and citations. Briefly explain the answer in reason.
-List supporting memory IDs in citations. Identify each cited fact's session and dia_id in reason.
+List supporting memory IDs in citations. Identify each cited fact's session and dia_id in reason."""
+    elif answer_format == DEFAULT_QA_ANSWER_FORMAT:
+        instructions = """Answer using only the supplied memories. Return one JSON object with exactly these keys:
+{"answer":"short answer","citations":["supporting memory_id"]}
+Use a plain string for answer. Cite only supporting memory IDs from the list. Omit explanations.
+If the memories are insufficient, return {"answer":"I don't know","citations":[]}."""
+    else:
+        raise ValueError(f"Unknown QA answer format: {answer_format!r}")
+    return f"""{instructions}
 
 Question:
 {question}
 
 Memories:
-{json.dumps(memories, ensure_ascii=False)}"""
+{json.dumps(visible, ensure_ascii=False, separators=(",", ":"))}"""

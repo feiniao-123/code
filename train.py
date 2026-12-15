@@ -5,7 +5,7 @@ import json
 import shutil
 import sys
 from datetime import timedelta
-from math import isfinite
+from math import isfinite, sqrt
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from memoryr2_v1.data import get_split_samples, load_locomo
 from memoryr2_v1.policy import ROLE_NAMES
-from memoryr2_v1.trainer import MemoryRLTrainer
+from memoryr2_v1.trainer import MemoryRLTrainer, REWARD_COMPONENT_NAMES
 from memoryr2_v1.encoder import TextEncoder
 from memoryr2_v1.progress import Progress
 from memoryr2_v1.training_log import TrainingImageLog
@@ -44,12 +44,18 @@ def gather_mean(accelerator: Accelerator, value: float) -> float:
     return float(gathered.mean().item())
 
 
-def summarize_chunks(accelerator: Accelerator, chunks, records: list[Any]) -> list[dict[str, Any]]:
+def summarize_chunks(
+    accelerator: Accelerator, chunks, records: list[Any], advantage_clip: float,
+) -> list[dict[str, Any]]:
     chunk_indices = {chunk["chunk_sign"]: index for index, chunk in enumerate(chunks)}
     role_indices = {role: index for index, role in enumerate(ROLE_NAMES)}
     # Reduce sums and counts once per conversation so ranks with few actions do not
     # carry the same weight as ranks with many actions.
-    totals = [[[0.0] * 5 for _ in ROLE_NAMES] for _ in chunks]
+    component_offset = 14
+    totals = [
+        [[0.0] * (component_offset + len(REWARD_COMPONENT_NAMES)) for _ in ROLE_NAMES]
+        for _ in chunks
+    ]
     for record in records:
         if not record.valid:
             continue
@@ -57,6 +63,26 @@ def summarize_chunks(accelerator: Accelerator, chunks, records: list[Any]) -> li
         stats = totals[index][role_indices[record.role]]
         stats[0] += record.reward
         stats[1] += 1
+        branch_adjustment = float(record.metadata.get("branch_reward_adjustment", 0.0))
+        if record.metadata.get("branch_comparison_ranks", 0) or (
+            record.metadata.get("branch_comparison_samples", 0) >= 2
+            and record.metadata.get("branch_outcome_count", 0) >= 2
+        ):
+            stats[5] += 1
+        if branch_adjustment > 1e-8:
+            stats[6] += 1
+        elif branch_adjustment < -1e-8:
+            stats[7] += 1
+        stats[8] += branch_adjustment
+        stats[9] += record.reward ** 2
+        stats[10] += int(record.reward > 1e-8)
+        stats[11] += int(record.reward < -1e-8)
+        if "group_advantage" in record.metadata:
+            stats[12] += 1
+            stats[13] += int(abs(record.metadata["group_advantage"]) >= advantage_clip)
+        components = record.metadata.get("reward_components", {})
+        for component_index, component_name in enumerate(REWARD_COMPONENT_NAMES):
+            stats[component_offset + component_index] += float(components.get(component_name, 0.0))
         loss = record.metadata.get("policy_loss")
         if loss is not None:
             if isfinite(loss):
@@ -68,13 +94,29 @@ def summarize_chunks(accelerator: Accelerator, chunks, records: list[Any]) -> li
     totals = accelerator.reduce(tensor, reduction="sum").cpu().tolist()
 
     def metrics(values):
-        reward, actions, loss, loss_actions, nonfinite_losses = values
+        reward, actions, loss, loss_actions, nonfinite_losses = values[:5]
+        mean_reward = reward / actions if actions else None
         return {
-            "mean_reward": reward / actions if actions else None,
+            "mean_reward": mean_reward,
+            "reward_std": sqrt(max(0.0, values[9] / actions - mean_reward ** 2)) if actions else None,
+            "positive_reward_actions": int(values[10]),
+            "negative_reward_actions": int(values[11]),
+            "zero_reward_actions": int(actions - values[10] - values[11]),
+            "advantage_at_clip_rate": values[13] / values[12] if values[12] else None,
             "mean_loss": loss / loss_actions if loss_actions else None,
             "actions": int(actions),
             "loss_actions": int(loss_actions),
             "nonfinite_losses": int(nonfinite_losses),
+            "branch_compared_actions": int(values[5]),
+            "branch_comparison_rate": values[5] / actions if actions else None,
+            "branch_positive_actions": int(values[6]),
+            "branch_negative_actions": int(values[7]),
+            "mean_branch_adjustment": values[8] / actions if actions else None,
+            "mean_branch_adjustment_when_compared": values[8] / values[5] if values[5] else None,
+            "reward_components": {
+                name: values[component_offset + index] / actions if actions else None
+                for index, name in enumerate(REWARD_COMPONENT_NAMES)
+            },
         }
 
     return [
@@ -82,7 +124,7 @@ def summarize_chunks(accelerator: Accelerator, chunks, records: list[Any]) -> li
             "session": index,
             "session_id": chunk["session_id"],
             "chunk_sign": chunk["chunk_sign"],
-            **metrics(map(sum, zip(*role_totals, strict=True))),
+            **metrics([sum(values) for values in zip(*role_totals, strict=True)]),
             "roles": {role: metrics(values) for role, values in zip(ROLE_NAMES, role_totals, strict=True)},
         }
         for index, (chunk, role_totals) in enumerate(zip(chunks, totals, strict=True), 1)
@@ -108,8 +150,32 @@ def save_rollout_trace(
                 "role": record.role,
                 "valid": record.valid,
                 "reward": record.reward,
+                "reward_components": record.metadata.get("reward_components", {}),
+                "reward_component_counts": record.metadata.get("reward_component_counts", {}),
                 "policy_loss": loss if loss is not None and isfinite(loss) else None,
                 "group_advantage": record.metadata.get("group_advantage", 0.0),
+                "branch_context_signature": record.metadata.get("branch_context_signature"),
+                "branch_context_summary": record.metadata.get("branch_context_summary"),
+                "branch_outcome_signature": record.metadata.get("branch_outcome_signature"),
+                "branch_outcome_summary": record.metadata.get("branch_outcome_summary"),
+                "branch_comparison_ranks": record.metadata.get("branch_comparison_ranks", 0),
+                "branch_comparison_mode": record.metadata.get("branch_comparison_mode"),
+                "branch_comparison_samples": record.metadata.get("branch_comparison_samples", 0),
+                "branch_outcome_samples": record.metadata.get("branch_outcome_samples", 0),
+                "branch_replay": record.metadata.get("branch_replay", False),
+                "branch_local_outcome": record.metadata.get("branch_local_outcome"),
+                "branch_local_reward": record.metadata.get("branch_local_reward"),
+                "branch_local_question_count": record.metadata.get("branch_local_question_count", 0),
+                "branch_lookahead_facts": record.metadata.get("branch_lookahead_facts", 0),
+                "branch_delayed_retrieval": record.metadata.get("branch_delayed_retrieval"),
+                "fidelity": record.metadata.get("fidelity"),
+                "branch_outcome_ranks": record.metadata.get("branch_outcome_ranks", 0),
+                "branch_outcome_count": record.metadata.get("branch_outcome_count", 0),
+                "branch_rarity": record.metadata.get("branch_rarity", 0.0),
+                "branch_mean_reward": record.metadata.get("branch_mean_reward", 0.0),
+                "branch_dominant_mean_reward": record.metadata.get("branch_dominant_mean_reward", 0.0),
+                "branch_quality_delta": record.metadata.get("branch_quality_delta", 0.0),
+                "branch_reward_adjustment": record.metadata.get("branch_reward_adjustment", 0.0),
                 "prompt_token_count": record.metadata.get("prompt_token_count", 0),
                 "completion": record.metadata.get("completion_text", ""),
                 "fact_id": record.fact_id,
@@ -122,6 +188,9 @@ def save_rollout_trace(
                 "evicted_memory_id": operation_event.get("evicted_memory_id"),
                 "operation_event": operation_event,
                 "source_similarity": record.metadata.get("source_similarity"),
+                "evidence_gained": record.metadata.get("evidence_gained", []),
+                "evidence_lost": record.metadata.get("evidence_lost", []),
+                "memory_token_delta": record.metadata.get("memory_token_delta"),
             }
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     with (trace_dir / "questions.jsonl").open("a", encoding="utf-8") as stream:
@@ -138,7 +207,7 @@ def validate_checkpoint(checkpoint, validation_samples, trainer, config, acceler
         )
         results = []
         for conversation in validation_samples:
-            results.extend(evaluator._run_conversation(conversation, progress=progress))
+            results.extend(evaluator._run_conversation(conversation, progress=progress, snapshot_dir=validated))
         progress("Save validated adapters", 0, 1)
         for role in ROLE_NAMES:
             shutil.copytree(checkpoint / role, validated / role, dirs_exist_ok=True)
@@ -189,6 +258,7 @@ def main() -> int:
     if args.resume_state and any(args.resume_state.rglob("*_model_states.pt")):
         parser.error("This GRPO launcher uses DDP. Use the saved SFT adapters for a new run from ZeRO-3.")
     log_root = args.log_dir or Path(config.get("log_dir", "/data1/beichen/shiyan/log"))
+    sft_provenance = {}
     for role in ROLE_NAMES:
         path = getattr(args, f"{role}_sft")
         if path is None:
@@ -199,6 +269,9 @@ def main() -> int:
         if not (path / "adapter_config.json").is_file() or not (path / "adapter_model.safetensors").is_file():
             parser.error(f"{role} SFT adapter is incomplete: {path}")
         config[f"{role}_sft"] = str(path)
+        provenance = path / "sft_data_provenance.json"
+        sft_provenance[role] = json.loads(provenance.read_text(encoding="utf-8")) if provenance.is_file() else None
+    config["sft_data_provenance"] = sft_provenance
     encoder = TextEncoder(args.encoder_path)
 
     accelerator = Accelerator(
@@ -318,7 +391,12 @@ def main() -> int:
                 update_started = monotonic()
                 local_loss = trainer.update_group(result["records"], progress=progress_callback)
                 update_seconds = monotonic() - update_started
-                chunk_metrics = summarize_chunks(accelerator, conversation["chunks"], result["records"])
+                chunk_metrics = summarize_chunks(
+                    accelerator,
+                    conversation["chunks"],
+                    result["records"],
+                    float(trainer.weights.get("advantage_clip", 2.0)),
+                )
                 if image_log:
                     image_log.update(
                         epoch, conversation["sample_id"], len(local_loss), update_seconds, chunk_metrics,
@@ -335,7 +413,10 @@ def main() -> int:
                     epoch=epoch,
                 )
             epoch_losses.extend(local_loss)
-            epoch_rewards.extend(record.reward for record in result["records"] if record.valid)
+            epoch_rewards.extend(
+                record.reward for record in result["records"]
+                if record.valid and not record.metadata.get("branch_replay")
+            )
             epoch_answer_scores.extend(
                 float(question["answer_f1"])
                 for question in result["metrics"]["session_questions"]

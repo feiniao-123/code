@@ -44,6 +44,33 @@ def evidence_recall(expected: set[str], found: set[str]) -> float:
     return len(expected & found) / len(expected)
 
 
+def evidence_change_reward(gained: set[str], lost: set[str], weight: float) -> float:
+    return weight * (len(gained) - len(lost))
+
+
+def compare_evidence_claims(before: dict[str, set[str]], after: dict[str, set[str]]) -> tuple[set[str], set[str]]:
+    gained = after.keys() - before.keys()
+    lost = {dia_id for dia_id, claims in before.items() if not claims <= after.get(dia_id, set())}
+    return gained, lost
+
+
+def add_to_running_mean(
+    values: dict[str, float], counts: dict[str, int], name: str, value: float,
+) -> float:
+    previous_mean = float(values.get(name, 0.0))
+    count = int(counts.get(name, 0))
+    current_mean = (previous_mean * count + float(value)) / (count + 1)
+    values[name] = current_mean
+    counts[name] = count + 1
+    return current_mean - previous_mean
+
+
+def uncited_evidence_ids(
+    retrieved_ids: set[str], cited_ids: set[str], expected_ids: set[str],
+) -> set[str]:
+    return (retrieved_ids & expected_ids) - cited_ids
+
+
 def citation_metrics(
     cited_memory_ids: list[str], retrieved_memory_ids: list[str], expected_dia_ids: set[str],
     memories_by_id: dict[str, dict[str, Any]],
@@ -58,7 +85,9 @@ def citation_metrics(
         if source.get("dia_id")
     }
     return {
-        "citation_f1": set_f1(cited_sources, expected_dia_ids),
+        "citation_f1": (
+            set_f1(cited_sources, expected_dia_ids) if expected_dia_ids else float(not cited)
+        ),
         "citation_precision": len(cited_sources & expected_dia_ids) / max(len(cited_sources), 1),
         "citation_recall": len(cited_sources & expected_dia_ids) / max(len(expected_dia_ids), 1),
         "citation_validity": len(valid_citations) / max(len(cited), 1),
