@@ -1,0 +1,50 @@
+{
+  "matcher_train": {
+    "rows": 3072,
+    "groups": 768,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0.48,
+    "overlap_accuracy": 0.60482
+  },
+  "matcher_validation": {
+    "rows": 768,
+    "groups": 192,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0.48,
+    "overlap_accuracy": 0.61849
+  },
+  "matcher_test": {
+    "rows": 768,
+    "groups": 192,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0.48,
+    "overlap_accuracy": 0.58333
+  },
+  "manager_train": {
+    "rows": 3072,
+    "groups": 768,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0,
+    "overlap_accuracy": 0.67383
+  },
+  "manager_validation": {
+    "rows": 768,
+    "groups": 192,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0,
+    "overlap_accuracy": 0.66146
+  },
+  "manager_test": {
+    "rows": 768,
+    "groups": 192,
+    "core_only_ceiling": 0.5,
+    "options_only_ceiling": 0.5,
+    "overlap_threshold": 0,
+    "overlap_accuracy": 0.6237
+  }
+}

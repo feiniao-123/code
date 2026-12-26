@@ -1,0 +1,51 @@
+{
+  "group_size": 8,
+  "mixed_precision": "fp16",
+  "qa_batch_size": 1,
+  "gradient_accumulation_steps": 1,
+  "learning_rate": 2e-06,
+  "reward_weights": {
+    "answer": 1.0,
+    "citation": 0.25,
+    "retrieval_evidence": 0.25,
+    "cross_session": 0.15
+  },
+  "local_branch_replay": {
+    "explicit_action_branches": true,
+    "lookahead_chunks": 2,
+    "lookahead_facts_per_chunk": 1,
+    "lookahead_weight": 0.3,
+    "rarity_weight": 0.05,
+    "candidate_weight": 0.08
+  },
+  "joint_memory": {
+    "writer_qa_weight": 0.5,
+    "shared_lr_scale": 1.0,
+    "gradient_sample_interval": 0,
+    "private_rank": 8,
+    "shared_rank": 0,
+    "sft_anchor_weight": 0.02,
+    "logit_block": 32,
+    "validate_initial": true,
+    "read_groups_per_conversation": 12,
+    "read_samples": 2,
+    "future": {
+      "weight": 0.1,
+      "interval": 1,
+      "horizon": 4,
+      "target_tokens": 48,
+      "prompt_tokens": 384
+    },
+    "shared_update_floor": 1.0
+  },
+  "exploration": {
+    "temperature_start": 1.15,
+    "temperature_end": 0.9,
+    "anneal_epochs": 8
+  },
+  "qa_answer_format": "compact",
+  "qa_reranker_candidate_method": "hybrid",
+  "qa_retrieval_method": "hybrid",
+  "memory_token_budget": 12000,
+  "local_files_only": true
+}
