@@ -1,0 +1,71 @@
+{
+  "splits": {
+    "train": {
+      "rows": 19723,
+      "worlds": 128,
+      "roles": {
+        "extractor": 928,
+        "matcher": 4861,
+        "manager": 9344,
+        "qa_reranker": 4590
+      },
+      "tasks": {
+        "extract": 544,
+        "match": 3197,
+        "write": 4992,
+        "absorb": 384,
+        "relation": 1664,
+        "admission": 3200,
+        "review": 1152,
+        "read": 4590
+      },
+      "sha256": "f8aabb8b481bf780941f970705559f7268b9d5ba3b9b1ecf05c0312b19605e5b",
+      "world_sha256": "1b3287298462d932d5bdb0670b6afc094a1d602ef576c837e2aa48d2035a76bf"
+    },
+    "validation": {
+      "rows": 2462,
+      "worlds": 16,
+      "roles": {
+        "extractor": 116,
+        "matcher": 608,
+        "manager": 1168,
+        "qa_reranker": 570
+      },
+      "tasks": {
+        "extract": 68,
+        "match": 400,
+        "write": 624,
+        "absorb": 48,
+        "relation": 208,
+        "admission": 400,
+        "review": 144,
+        "read": 570
+      },
+      "sha256": "f698be65625656a600aea504f9ae8a53f714bf61fb922a7c5b6b517b175c44b7",
+      "world_sha256": "3cb434d20322af42daca233dcecc8547a49e9a33189e9535870e82b9551952f1"
+    },
+    "test": {
+      "rows": 2468,
+      "worlds": 16,
+      "roles": {
+        "extractor": 116,
+        "matcher": 608,
+        "manager": 1168,
+        "qa_reranker": 576
+      },
+      "tasks": {
+        "extract": 68,
+        "match": 400,
+        "write": 624,
+        "absorb": 48,
+        "relation": 208,
+        "admission": 400,
+        "review": 144,
+        "read": 576
+      },
+      "sha256": "4d41e28f81f447e4d06c59fff1c9a7d613026456ca044f0679d6bce87dbb5b3f",
+      "world_sha256": "ec106cd10d74c91507b4c5c1950f9d58f3455a1c961e971b6bf73553d8a043f6"
+    }
+  },
+  "origin": "original studio conversations, seed 10061, no corpus inputs"
+}

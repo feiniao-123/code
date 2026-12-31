@@ -1,0 +1,11 @@
+{
+  "sft_lr": 0.00002,
+  "rl_lr": 0.000002,
+  "patience": 5,
+  "temperature": 2.0,
+  "kl": 0.02,
+  "citation": 0.15,
+  "damage": 0.25,
+  "read_cost": 0.02,
+  "grad_clip": 1.0
+}

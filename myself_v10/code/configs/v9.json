@@ -1,0 +1,13 @@
+{
+  "epochs": 15,
+  "qa_batch_size": 2,
+  "save_rollout_traces": false,
+  "v9": {
+    "fraction": 0.25,
+    "proposals": 6,
+    "probes": 12,
+    "sft_epochs": 15,
+    "sft_lr": 0.000005,
+    "patience": 5
+  }
+}

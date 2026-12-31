@@ -1,0 +1,19 @@
+{
+  "extractor": {
+    "adapter_config.json": "649dafcef55e308ef897d89c209194fe44fd4f2f2013f096302be8025936d9c1",
+    "adapter_model.safetensors": "de7d7e8327d19b8069758dabe638285a35fdfb0ca4bc1a250c8414ee58e8029f"
+  },
+  "matcher": {
+    "adapter_config.json": "649dafcef55e308ef897d89c209194fe44fd4f2f2013f096302be8025936d9c1",
+    "adapter_model.safetensors": "40cfa4f2d6c696544a2ab3b20a371523956d09b39c7e07d3d1e7f8276c006459"
+  },
+  "manager": {
+    "adapter_config.json": "649dafcef55e308ef897d89c209194fe44fd4f2f2013f096302be8025936d9c1",
+    "adapter_model.safetensors": "1862a5ef2dc33717ab0d7eef9895deeff21b6c617efedfc2cc1365d14d587b98"
+  },
+  "qa_reranker": {
+    "adapter_config.json": "edf5d4b2a124a4213ccf8771abc601c9bf01d2fb88d3d5428b6a9a65c7edc64f",
+    "adapter_model.safetensors": "ee894e8a4e1d3c0079a1217a8d054603d1ae56826da86bfdb308dd0ea230ed90"
+  },
+  "selector": "8d581338ed3d39f77f2080e794ac1736114602b7964e14fbdc1416c9aeb326e8"
+}

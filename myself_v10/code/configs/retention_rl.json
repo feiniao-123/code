@@ -1,0 +1,19 @@
+{
+  "learning_rate": 0.000002,
+  "retention_training": {
+    "fraction": 0.25,
+    "pairs_per_conversation": 48,
+    "qa_pairs_per_conversation": 24,
+    "curriculum": [8, 8, 16, 16],
+    "temperature": 2.0,
+    "logit_limit": 4.0,
+    "anchor": 0.02,
+    "max_grad_norm": 1.0,
+    "reward_std_floor": 0.10,
+    "recovery_weight": 0.20,
+    "future_weight": 1.0,
+    "cost_weight": 12.0,
+    "pressure_exponent": 2.0,
+    "prompt_limit": 512
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "epochs": 15,
+  "qa_batch_size": 2,
+  "save_rollout_traces": false,
+  "v10": {
+    "fraction": 0.25,
+    "proposals": 6,
+    "probes": 12,
+    "sft_epochs": 15,
+    "sft_lr": {
+      "extractor": 5e-07,
+      "matcher": 2e-06,
+      "manager": 2e-06,
+      "qa_reranker": 5e-07
+    },
+    "patience": 5,
+    "anchor": 0.02,
+    "digit_weight": 0.25
+  }
+}
